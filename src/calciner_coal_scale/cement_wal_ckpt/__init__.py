@@ -7,6 +7,7 @@ from .contracts import (
     OptimisticLockError,
     RetractionReceipt,
     RollbackOutcome,
+    ShiftHandoverReceipt,
 )
 from .service import CementWalCheckpointService
 
@@ -18,4 +19,5 @@ __all__ = [
     "OptimisticLockError",
     "RetractionReceipt",
     "RollbackOutcome",
+    "ShiftHandoverReceipt",
 ]

@@ -267,6 +267,88 @@ class KilnScaleProbeService:
         finally:
             wal.close()
 
+        # 4. Broken-line retransmission / re-packaged retry must never double count coal samples.
+        wal_dedup = CementWalCheckpointService(":memory:", initial_rule=spec)
+        try:
+            clean = self._stream.ingest_records(raw_samples, cutoff_ts, rule_version=spec.rule_version)
+            recs = masker.process_batch(clean.samples).records
+            half = len(recs) // 2
+            first_active = self._reducer.reduce_records(
+                recs[:half], rule_version=spec.rule_version
+            ).active_count
+            first = wal_dedup.commit_shard_batch("dd-1", "shard-1", recs[:half], expected_lock_rev=0)
+            # Same canonical samples, new idempotency key and a different shard split.
+            overlap_size = max(1, half // 2)
+            overlap = recs[:overlap_size] + recs[half:]
+            second = wal_dedup.commit_shard_batch(
+                "dd-2-repacked", "shard-2", overlap, expected_lock_rev=first.lock_rev
+            )
+            # A pure retransmission of the entire first shard under yet another key.
+            retry = wal_dedup.commit_shard_batch(
+                "dd-3-retry", "shard-3", recs[:half], expected_lock_rev=second.lock_rev
+            )
+            direct_state = self._reducer.reduce_records(recs, rule_version=spec.rule_version)
+            dedup_ok = (
+                first.checkpoint.heat_state.active_count == first_active
+                and second.deduped_sample_count == overlap_size
+                and retry.accepted_sample_count == 0
+                and retry.deduped_sample_count == half
+                and retry.checkpoint.heat_state.active_count == direct_state.active_count
+                and abs(retry.checkpoint.heat_state.mean_heat - direct_state.mean_heat) < 1e-11
+                and retry.checkpoint.state_hash
+                == wal_dedup.current_status()[2].state_hash
+            )
+            results.append(
+                FaultReplayItem(
+                    case_name="sample_level_dedup_on_retransmission",
+                    passed=dedup_ok,
+                    detail=(
+                        f"accepted={second.accepted_sample_count}, deduped={second.deduped_sample_count}, "
+                        f"retry_deduped={retry.deduped_sample_count}, active={direct_state.active_count}"
+                    ),
+                )
+            )
+
+            # 5. Out-of-order split delivery must reconcile exactly with whole-shift accounting.
+            whole_wal = CementWalCheckpointService(":memory:", initial_rule=spec)
+            try:
+                whole = whole_wal.commit_shard_batch("whole", "all", recs, expected_lock_rev=0)
+                ordered = list(recs)
+                ordered.reverse()
+                third = max(1, len(ordered) // 3)
+                split_wal = CementWalCheckpointService(":memory:", initial_rule=spec)
+                s1 = split_wal.commit_shard_batch("p1", "a", ordered[:third], expected_lock_rev=0)
+                s2 = split_wal.commit_shard_batch(
+                    "p2", "b", ordered[third:2 * third], expected_lock_rev=s1.lock_rev
+                )
+                s3 = split_wal.commit_shard_batch(
+                    "p3", "c", ordered[2 * third:], expected_lock_rev=s2.lock_rev
+                )
+                parity_ok = (
+                    s3.checkpoint.state_hash == whole.checkpoint.state_hash
+                    and s3.checkpoint.heat_state.active_count
+                    == whole.checkpoint.heat_state.active_count
+                    and abs(
+                        s3.checkpoint.heat_state.mean_heat
+                        - whole.checkpoint.heat_state.mean_heat
+                    ) < 1e-12
+                )
+                results.append(
+                    FaultReplayItem(
+                        case_name="out_of_order_split_matches_whole_shift",
+                        passed=parity_ok,
+                        detail=(
+                            f"split_hash={s3.checkpoint.state_hash}, "
+                            f"whole_hash={whole.checkpoint.state_hash}"
+                        ),
+                    )
+                )
+                split_wal.close()
+            finally:
+                whole_wal.close()
+        finally:
+            wal_dedup.close()
+
         passed_cnt = sum(1 for item in results if item.passed)
         return FaultReplaySuiteReport(
             passed_count=passed_cnt,

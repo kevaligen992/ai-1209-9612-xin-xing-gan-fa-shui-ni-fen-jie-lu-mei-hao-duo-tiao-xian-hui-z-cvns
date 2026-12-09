@@ -9,6 +9,7 @@ from calciner_coal_scale.ash_scale_fence import StaleRuleFenceError
 from calciner_coal_scale.cement_wal_ckpt import LedgerNotFoundError, OptimisticLockError
 from calciner_coal_scale.clinker_pad_mask import CoalScaleSpec
 from calciner_coal_scale.kiln_feed_stream import StreamValidationError
+from calciner_coal_scale.shift_handover import ShiftHandoverValidationError
 
 from .coordinator import CalcinerCoordinator
 
@@ -20,6 +21,7 @@ REGISTERED_ROUTES = (
     "POST /api/v1/calciner/ingest",
     "POST /api/v1/calciner/retract",
     "POST /api/v1/calciner/rules/rollback",
+    "POST /api/v1/calciner/shift-handover",
 )
 
 
@@ -75,6 +77,20 @@ class CalcinerRouter:
                         idempotency_key=idempotency_key,
                         reason=reason,
                         expected_lock_rev=int(expected_rev) if expected_rev is not None else None,
+                    )
+                    return HTTPStatus.OK, result
+
+                if clean_path == "/api/v1/calciner/shift-handover":
+                    shift_id = str(payload.get("shift_id", "")).strip()
+                    raw_lines = payload.get("expected_kiln_lines", [])
+                    expected_lines = [str(item).strip() for item in raw_lines if str(item).strip()]
+                    expected_rev = payload.get("expected_lock_rev")
+                    require_cert = bool(payload.get("require_certification", False))
+                    result = self.coordinator.adjudicate_handover(
+                        shift_id=shift_id,
+                        expected_kiln_lines=expected_lines,
+                        expected_lock_rev=int(expected_rev) if expected_rev is not None else None,
+                        require_certification=require_cert,
                     )
                     return HTTPStatus.OK, result
 

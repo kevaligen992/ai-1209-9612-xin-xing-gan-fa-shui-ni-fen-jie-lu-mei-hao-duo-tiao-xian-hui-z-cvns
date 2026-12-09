@@ -2,7 +2,8 @@
 
 import json
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+import threading
+from typing import Any, Iterable, Mapping, Sequence
 
 from calciner_coal_scale.ash_scale_fence import AshFencePolicy, AshScaleFenceService
 from calciner_coal_scale.calciner_step_update import (
@@ -15,6 +16,7 @@ from calciner_coal_scale.cement_wal_ckpt import (
     CommitReceipt,
     RetractionReceipt,
     RollbackOutcome,
+    ShiftHandoverReceipt,
 )
 from calciner_coal_scale.clinker_pad_mask import ClinkerPadMaskService, CoalScaleSpec
 from calciner_coal_scale.coal_heat_reducer import CoalHeatReducerService, HeatAccumulatorState
@@ -25,6 +27,7 @@ from calciner_coal_scale.kiln_scale_probe import (
     ParityReport,
     ScaleBenchmarkReport,
 )
+from calciner_coal_scale.shift_handover import ShiftHandoverService
 
 
 def _load_defaults(config_path: Path | None = None) -> dict[str, Any]:
@@ -72,6 +75,11 @@ class CalcinerCoordinator:
         self.fence = AshScaleFenceService(default_spec.rule_version, policy=fence_policy)
         self.wal = CementWalCheckpointService(db_path=db_path, initial_rule=default_spec, step_config=step_config)
         self.probe = KilnScaleProbeService()
+        self.handover = ShiftHandoverService()
+        # Serializes mutating pipeline calls so concurrent HTTP threads can never
+        # interleave WAL commits with in-memory state refreshes: every receipt and
+        # the official heat consumption it references describe the same samples.
+        self._mutation_lock = threading.RLock()
 
         lock_rev, active_spec, active_ckpt = self.wal.current_status()
         self._sync_modules_from_wal(active_spec, active_ckpt.model_state, active_ckpt.heat_state)
@@ -93,6 +101,16 @@ class CalcinerCoordinator:
         """Close persistent WAL resources."""
         self.wal.close()
 
+    def current_lock_rev(self) -> int:
+        """Read the current ledger revision under the mutation lock.
+
+        Holding the same RLock as writers guarantees callers never observe the
+        transient window inside a commit where the previous ACTIVE checkpoint has
+        been marked SUPERSEDED before its replacement is inserted.
+        """
+        with self._mutation_lock:
+            return self.wal.current_status()[0]
+
     def ingest_shard(
         self,
         idempotency_key: str,
@@ -102,50 +120,56 @@ class CalcinerCoordinator:
         expected_lock_rev: int | None = None,
     ) -> dict[str, Any]:
         """Run M1->M2->M5->M6 ingestion pipeline for a shard with optimistic locking."""
-        cur_rev, active_spec, _ = self.wal.current_status()
-        target_rev = cur_rev if expected_lock_rev is None else expected_lock_rev
+        with self._mutation_lock:
+            cur_rev, active_spec, _ = self.wal.current_status()
+            target_rev = cur_rev if expected_lock_rev is None else expected_lock_rev
 
-        batch = self.stream.ingest_records(
-            raw_records,
-            window_cutoff_ts=window_cutoff_ts,
-            shard_id=shard_id,
-            rule_version=active_spec.rule_version,
-        )
-        masked = self.masker.process_batch(batch.samples)
-        baseline_mean = (
-            self.heat_state.mean_heat
-            if self.heat_state.active_count > 0
-            else active_spec.clinker_target_kcal_per_kg
-        )
-        baseline_std = max(masked.guarded_std_dev, 1.0)
-        fenced = self.fence.evaluate_records(
-            masked.records,
-            baseline_mean=baseline_mean,
-            baseline_std=baseline_std,
-            strict_version=True,
-        )
-        receipt: CommitReceipt = self.wal.commit_shard_batch(
-            idempotency_key=idempotency_key,
-            shard_id=shard_id,
-            records=fenced.gated_records,
-            expected_lock_rev=target_rev,
-        )
-        self.lock_rev = receipt.lock_rev
-        self.model_state = receipt.checkpoint.model_state
-        self.heat_state = receipt.checkpoint.heat_state
-        return {
-            "idempotency_key": receipt.idempotency_key,
-            "shard_id": receipt.shard_id,
-            "rule_version": receipt.rule_version,
-            "lock_rev": receipt.lock_rev,
-            "idempotent_replay": receipt.idempotent_replay,
-            "dropped_future_count": batch.dropped_future_count,
-            "masked_padding_count": masked.masked_count,
-            "attenuated_count": fenced.attenuated_count,
-            "state_hash": receipt.checkpoint.state_hash,
-            "heat_summary": receipt.checkpoint.heat_state.to_summary_dict(),
-            "model_state": receipt.checkpoint.model_state.to_dict(),
-        }
+            batch = self.stream.ingest_records(
+                raw_records,
+                window_cutoff_ts=window_cutoff_ts,
+                shard_id=shard_id,
+                rule_version=active_spec.rule_version,
+            )
+            masked = self.masker.process_batch(batch.samples)
+            # Pin the fence baseline to the calibration target heat rate and the
+            # batch's own standard deviation so the attenuation decision for a coal
+            # sample is independent of shard boundaries and commit ordering. This is
+            # what makes broken-line retransmission, re-packaged retries, and
+            # out-of-order delivery reconcile exactly with whole-shift accounting.
+            baseline_std = max(masked.guarded_std_dev, 1.0)
+            fenced = self.fence.evaluate_records(
+                masked.records,
+                baseline_mean=active_spec.clinker_target_kcal_per_kg,
+                baseline_std=baseline_std,
+                strict_version=True,
+                deterministic_baseline=True,
+                fallback_mean=active_spec.clinker_target_kcal_per_kg,
+            )
+            receipt: CommitReceipt = self.wal.commit_shard_batch(
+                idempotency_key=idempotency_key,
+                shard_id=shard_id,
+                records=fenced.gated_records,
+                expected_lock_rev=target_rev,
+            )
+            self.lock_rev = receipt.lock_rev
+            self.model_state = receipt.checkpoint.model_state
+            self.heat_state = receipt.checkpoint.heat_state
+            return {
+                "idempotency_key": receipt.idempotency_key,
+                "shard_id": receipt.shard_id,
+                "rule_version": receipt.rule_version,
+                "lock_rev": receipt.lock_rev,
+                "idempotent_replay": receipt.idempotent_replay,
+                "accepted_sample_count": receipt.accepted_sample_count,
+                "deduped_sample_count": receipt.deduped_sample_count,
+                "duplicate_within_shard_count": receipt.duplicate_within_shard_count,
+                "dropped_future_count": batch.dropped_future_count,
+                "masked_padding_count": masked.masked_count,
+                "attenuated_count": fenced.attenuated_count,
+                "state_hash": receipt.checkpoint.state_hash,
+                "heat_summary": receipt.checkpoint.heat_state.to_summary_dict(),
+                "model_state": receipt.checkpoint.model_state.to_dict(),
+            }
 
     def retract_shard(
         self,
@@ -154,25 +178,50 @@ class CalcinerCoordinator:
         expected_lock_rev: int | None = None,
     ) -> dict[str, Any]:
         """Retract a late shard and recompute active checkpoint deterministically."""
-        cur_rev, _, _ = self.wal.current_status()
-        target_rev = cur_rev if expected_lock_rev is None else expected_lock_rev
-        receipt: RetractionReceipt = self.wal.retract_shard(
-            idempotency_key=idempotency_key,
-            reason=reason,
-            expected_lock_rev=target_rev,
-        )
-        self.lock_rev = receipt.new_lock_rev
-        self.model_state = receipt.checkpoint.model_state
-        self.heat_state = receipt.checkpoint.heat_state
-        return {
-            "retracted_key": receipt.retracted_key,
-            "reason": receipt.reason,
-            "prev_lock_rev": receipt.prev_lock_rev,
-            "new_lock_rev": receipt.new_lock_rev,
-            "remaining_shard_count": receipt.remaining_shard_count,
-            "state_hash": receipt.checkpoint.state_hash,
-            "heat_summary": receipt.checkpoint.heat_state.to_summary_dict(),
-        }
+        with self._mutation_lock:
+            cur_rev, _, _ = self.wal.current_status()
+            target_rev = cur_rev if expected_lock_rev is None else expected_lock_rev
+            receipt: RetractionReceipt = self.wal.retract_shard(
+                idempotency_key=idempotency_key,
+                reason=reason,
+                expected_lock_rev=target_rev,
+            )
+            self.lock_rev = receipt.new_lock_rev
+            self.model_state = receipt.checkpoint.model_state
+            self.heat_state = receipt.checkpoint.heat_state
+            return {
+                "retracted_key": receipt.retracted_key,
+                "reason": receipt.reason,
+                "prev_lock_rev": receipt.prev_lock_rev,
+                "new_lock_rev": receipt.new_lock_rev,
+                "remaining_shard_count": receipt.remaining_shard_count,
+                "state_hash": receipt.checkpoint.state_hash,
+                "heat_summary": receipt.checkpoint.heat_state.to_summary_dict(),
+            }
+
+    def adjudicate_handover(
+        self,
+        shift_id: str,
+        expected_kiln_lines: Sequence[str],
+        expected_lock_rev: int | None = None,
+        require_certification: bool = False,
+    ) -> dict[str, Any]:
+        """Adjudicate a shift handover and bind the receipt to one whole-shift state."""
+        with self._mutation_lock:
+            cur_rev, _, _ = self.wal.current_status()
+            target_rev = cur_rev if expected_lock_rev is None else expected_lock_rev
+            receipt: ShiftHandoverReceipt = self.wal.adjudicate_shift_handover(
+                shift_id=shift_id,
+                expected_kiln_lines=tuple(expected_kiln_lines),
+                expected_lock_rev=target_rev,
+                require_certification=require_certification,
+            )
+            return {
+                "shift_id": receipt.shift_id,
+                "lock_rev": receipt.lock_rev,
+                "idempotent_replay": receipt.idempotent_replay,
+                "decision": receipt.decision.to_dict(),
+            }
 
     def register_and_activate_rule(
         self,
@@ -180,19 +229,20 @@ class CalcinerCoordinator:
         expected_lock_rev: int | None = None,
     ) -> int:
         """Register a new calibration rule version and propagate across pipeline modules."""
-        new_rev = self.wal.register_rule_version(
-            spec,
-            activate=True,
-            expected_lock_rev=expected_lock_rev,
-        )
-        self.fence.switch_rule_version(spec.rule_version, fence_previous=True)
-        self.masker.apply_rule_spec(spec)
-        self.stream.default_rule_version = spec.rule_version
-        _, _, ckpt = self.wal.current_status()
-        self.lock_rev = new_rev
-        self.model_state = ckpt.model_state
-        self.heat_state = ckpt.heat_state
-        return new_rev
+        with self._mutation_lock:
+            new_rev = self.wal.register_rule_version(
+                spec,
+                activate=True,
+                expected_lock_rev=expected_lock_rev,
+            )
+            self.fence.switch_rule_version(spec.rule_version, fence_previous=True)
+            self.masker.apply_rule_spec(spec)
+            self.stream.default_rule_version = spec.rule_version
+            _, _, ckpt = self.wal.current_status()
+            self.lock_rev = new_rev
+            self.model_state = ckpt.model_state
+            self.heat_state = ckpt.heat_state
+            return new_rev
 
     def rollback_rule(
         self,
@@ -200,55 +250,58 @@ class CalcinerCoordinator:
         expected_lock_rev: int | None = None,
     ) -> dict[str, Any]:
         """Roll back calibration rule version and isolate stale state across all modules."""
-        cur_rev, _, _ = self.wal.current_status()
-        target_rev = cur_rev if expected_lock_rev is None else expected_lock_rev
-        outcome: RollbackOutcome = self.wal.rollback_to_rule(
-            target_rule_version=target_rule_version,
-            expected_lock_rev=target_rev,
-        )
-        self.fence.switch_rule_version(outcome.target_rule.rule_version, fence_previous=True)
-        self.masker.apply_rule_spec(outcome.target_rule)
-        self.stream.default_rule_version = outcome.target_rule.rule_version
-        self.lock_rev = outcome.new_lock_rev
-        self.model_state = outcome.checkpoint.model_state
-        self.heat_state = outcome.checkpoint.heat_state
-        return {
-            "prev_rule_version": outcome.prev_rule_version,
-            "active_rule_version": outcome.target_rule.rule_version,
-            "prev_lock_rev": outcome.prev_lock_rev,
-            "new_lock_rev": outcome.new_lock_rev,
-            "isolated_shard_count": outcome.isolated_shard_count,
-            "isolated_ckpt_count": outcome.isolated_ckpt_count,
-            "state_hash": outcome.checkpoint.state_hash,
-            "fenced_versions": sorted(self.fence.fenced_versions),
-        }
+        with self._mutation_lock:
+            cur_rev, _, _ = self.wal.current_status()
+            target_rev = cur_rev if expected_lock_rev is None else expected_lock_rev
+            outcome: RollbackOutcome = self.wal.rollback_to_rule(
+                target_rule_version=target_rule_version,
+                expected_lock_rev=target_rev,
+            )
+            self.fence.switch_rule_version(outcome.target_rule.rule_version, fence_previous=True)
+            self.masker.apply_rule_spec(outcome.target_rule)
+            self.stream.default_rule_version = outcome.target_rule.rule_version
+            self.lock_rev = outcome.new_lock_rev
+            self.model_state = outcome.checkpoint.model_state
+            self.heat_state = outcome.checkpoint.heat_state
+            return {
+                "prev_rule_version": outcome.prev_rule_version,
+                "active_rule_version": outcome.target_rule.rule_version,
+                "prev_lock_rev": outcome.prev_lock_rev,
+                "new_lock_rev": outcome.new_lock_rev,
+                "isolated_shard_count": outcome.isolated_shard_count,
+                "isolated_ckpt_count": outcome.isolated_ckpt_count,
+                "state_hash": outcome.checkpoint.state_hash,
+                "fenced_versions": sorted(self.fence.fenced_versions),
+            }
 
     def get_state_summary(self) -> dict[str, Any]:
         """Return current active rule, checkpoint hash, model parameters, and heat statistics."""
-        lock_rev, spec, ckpt = self.wal.current_status()
-        self.fence.assert_pipeline_alignment(ckpt.model_state, ckpt.heat_state)
-        return {
-            "rule_version": spec.rule_version,
-            "lock_rev": lock_rev,
-            "journal_mode": ckpt.journal_mode,
-            "state_hash": ckpt.state_hash,
-            "step_index": ckpt.step_index,
-            "fenced_versions": sorted(self.fence.fenced_versions),
-            "model_state": ckpt.model_state.to_dict(),
-            "heat_summary": ckpt.heat_state.to_summary_dict(),
-        }
+        with self._mutation_lock:
+            lock_rev, spec, ckpt = self.wal.current_status()
+            self.fence.assert_pipeline_alignment(ckpt.model_state, ckpt.heat_state)
+            return {
+                "rule_version": spec.rule_version,
+                "lock_rev": lock_rev,
+                "journal_mode": ckpt.journal_mode,
+                "state_hash": ckpt.state_hash,
+                "step_index": ckpt.step_index,
+                "fenced_versions": sorted(self.fence.fenced_versions),
+                "model_state": ckpt.model_state.to_dict(),
+                "heat_summary": ckpt.heat_state.to_summary_dict(),
+            }
 
     def verify_parity(self, num_lines: int = 3, samples_per_line: int = 10) -> ParityReport:
         """Run five-way parity probe using active calibration rule."""
-        _, spec, _ = self.wal.current_status()
-        samples, cutoff_ts = self.stream.generate_plant_samples(
-            num_lines=num_lines,
-            samples_per_line=samples_per_line,
-            rule_version=spec.rule_version,
-            include_padding=True,
-            include_future=True,
-        )
-        return self.probe.verify_five_way_parity(samples, cutoff_ts, spec)
+        with self._mutation_lock:
+            _, spec, _ = self.wal.current_status()
+            samples, cutoff_ts = self.stream.generate_plant_samples(
+                num_lines=num_lines,
+                samples_per_line=samples_per_line,
+                rule_version=spec.rule_version,
+                include_padding=True,
+                include_future=True,
+            )
+            return self.probe.verify_five_way_parity(samples, cutoff_ts, spec)
 
     def run_benchmark(self, items: int = 400) -> ScaleBenchmarkReport:
         """Delegate N-item linear memory/latency probe."""

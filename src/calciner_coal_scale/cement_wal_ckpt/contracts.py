@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from calciner_coal_scale.calciner_step_update.contracts import ThermalModelState
 from calciner_coal_scale.clinker_pad_mask.contracts import CoalScaleSpec
 from calciner_coal_scale.coal_heat_reducer.contracts import HeatAccumulatorState
+from calciner_coal_scale.shift_handover.contracts import ShiftHandoverDecision
 
 
 class OptimisticLockError(RuntimeError):
@@ -32,7 +33,13 @@ class CheckpointSnapshot:
 
 @dataclass(frozen=True)
 class CommitReceipt:
-    """Receipt returned after committing or replaying a shard batch."""
+    """Receipt returned after committing or replaying a shard batch.
+
+    ``deduped_sample_count`` counts coal samples that were already accounted for
+    under another committed shard (broken-line retransmission or a re-packaged
+    retry) and were therefore excluded from the ledger rather than double counted.
+    ``accepted_sample_count`` is the number of samples this commit actually added.
+    """
 
     idempotency_key: str
     shard_id: str
@@ -40,6 +47,9 @@ class CommitReceipt:
     lock_rev: int
     idempotent_replay: bool
     checkpoint: CheckpointSnapshot
+    accepted_sample_count: int = 0
+    deduped_sample_count: int = 0
+    duplicate_within_shard_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -65,3 +75,13 @@ class RollbackOutcome:
     isolated_shard_count: int
     isolated_ckpt_count: int
     checkpoint: CheckpointSnapshot
+
+
+@dataclass(frozen=True)
+class ShiftHandoverReceipt:
+    """Persisted receipt of an adjudicated shift handover bound to one state hash."""
+
+    shift_id: str
+    lock_rev: int
+    decision: ShiftHandoverDecision
+    idempotent_replay: bool = False

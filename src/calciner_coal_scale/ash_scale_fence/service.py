@@ -88,10 +88,24 @@ class AshScaleFenceService:
         baseline_mean: float,
         baseline_std: float,
         strict_version: bool = True,
+        deterministic_baseline: bool = False,
+        fallback_mean: float = 0.0,
     ) -> FenceEvaluationReport:
-        """Attenuate ash/moisture/scale outliers and reject or mask stale-rule records."""
+        """Attenuate ash/moisture/scale outliers and reject or mask stale-rule records.
+
+        When ``deterministic_baseline`` is True, the z-score baseline is pinned to the
+        fixed ``fallback_mean`` (the calibration target heat rate) instead of an
+        externally supplied running mean.  Combined with a per-batch standard deviation
+        (already computed by the masker from the samples themselves), the attenuation
+        decision then depends only on each sample's own shard contents — never on how
+        many other shards were committed earlier.  This keeps re-packaged retries and
+        out-of-order shard delivery bit-for-bit consistent with whole-shift accounting.
+        """
         safe_std = max(math.sqrt(MIN_VARIANCE_FLOOR), baseline_std if math.isfinite(baseline_std) else 0.0)
-        safe_mean = baseline_mean if math.isfinite(baseline_mean) else 0.0
+        if deterministic_baseline:
+            safe_mean = fallback_mean if math.isfinite(fallback_mean) else 0.0
+        else:
+            safe_mean = baseline_mean if math.isfinite(baseline_mean) else 0.0
 
         gated: list[ScaledClinkerRecord] = []
         audits: list[FenceAuditItem] = []

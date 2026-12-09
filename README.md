@@ -29,7 +29,8 @@ PYTHONPATH=src python3 -m calciner_coal_scale.cli serve --host 0.0.0.0 --port 80
 - `src/calciner_coal_scale/coal_heat_reducer/`：跨窑线确定性规范键排序、高精度补偿累加及中心化二阶矩可结合归约。
 - `src/calciner_coal_scale/calciner_step_update/`：熟料热耗线性回归梯度累积、范数裁剪与学习率步长衰减。
 - `src/calciner_coal_scale/ash_scale_fence/`：高灰分/高水分煤质突变衰减门限与跨标定版本陈旧状态围栏。
-- `src/calciner_coal_scale/cement_wal_ckpt/`：SQLite WAL 模式窑线配方与标定版本账本、`BEGIN IMMEDIATE` 乐观锁、幂等重放、迟到分片撤回及版本回滚。
+- `src/calciner_coal_scale/cement_wal_ckpt/`：SQLite WAL 模式窑线配方与标定版本账本、`BEGIN IMMEDIATE` 乐观锁、分片幂等重放、**煤样规范键级去重账本（断线补传/重新分包重试不重复计煤样）**、迟到分片撤回及版本回滚。
+- `src/calciner_coal_scale/shift_handover/`：当班多窑线覆盖度裁定，`CERTIFIED`/`PARTIAL`/`REJECTED` 决策与整班 `state_hash` 绑定，缺线扣留正式认证而非按低耗处理。
 - `src/calciner_coal_scale/kiln_scale_probe/`：逐条/微批/合批/乱序/多分片等价性核验与线性内存耗时探针。
 - `src/calciner_coal_scale/coordinator.py`、`http_api.py`、`cli.py`：全链路协调器、标准库 HTTP 接口与命令行入口。
 

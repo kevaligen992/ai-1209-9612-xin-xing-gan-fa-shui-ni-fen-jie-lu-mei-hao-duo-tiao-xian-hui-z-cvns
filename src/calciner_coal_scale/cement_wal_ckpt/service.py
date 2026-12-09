@@ -19,6 +19,11 @@ from calciner_coal_scale.clinker_pad_mask.contracts import (
 )
 from calciner_coal_scale.coal_heat_reducer.contracts import HeatAccumulatorState
 from calciner_coal_scale.coal_heat_reducer.service import CoalHeatReducerService
+from calciner_coal_scale.shift_handover.contracts import (
+    KilnLineCoverage,
+    ShiftHandoverDecision,
+)
+from calciner_coal_scale.shift_handover.service import ShiftHandoverService
 
 from .contracts import (
     CheckpointSnapshot,
@@ -27,6 +32,7 @@ from .contracts import (
     OptimisticLockError,
     RetractionReceipt,
     RollbackOutcome,
+    ShiftHandoverReceipt,
 )
 
 
@@ -128,6 +134,42 @@ def _compute_state_hash(rule_version: str, model_json: str, heat_json: str) -> s
     return digest.hexdigest()[:16]
 
 
+def _encode_handover_decision(decision: ShiftHandoverDecision) -> str:
+    return json.dumps(decision.to_dict(), separators=(",", ":"), sort_keys=True, ensure_ascii=False)
+
+
+def _decode_handover_decision(raw_json: str) -> ShiftHandoverDecision:
+    data = json.loads(raw_json)
+    return ShiftHandoverDecision(
+        shift_id=str(data["shift_id"]),
+        rule_version=str(data["rule_version"]),
+        status=str(data["status"]),
+        expected_kiln_lines=tuple(str(v) for v in data["expected_kiln_lines"]),
+        reported_kiln_lines=tuple(str(v) for v in data["reported_kiln_lines"]),
+        missing_kiln_lines=tuple(str(v) for v in data["missing_kiln_lines"]),
+        certifiable=bool(data["certifiable"]),
+        coverage=tuple(
+            KilnLineCoverage(
+                kiln_line_id=str(item["kiln_line_id"]),
+                reported=bool(item["reported"]),
+                active_sample_count=int(item["active_sample_count"]),
+                masked_sample_count=int(item["masked_sample_count"]),
+            )
+            for item in data["coverage"]
+        ),
+        total_active_count=int(data["total_active_count"]),
+        total_masked_count=int(data["total_masked_count"]),
+        mean_heat=float(data["mean_heat"]),
+        variance=float(data["variance"]),
+        model_weights=tuple(float(v) for v in data["model_weights"]),
+        model_bias=float(data["model_bias"]),
+        state_hash=str(data["state_hash"]),
+        lock_rev=int(data["lock_rev"]),
+        receipt_idempotency_keys=tuple(str(v) for v in data["receipt_idempotency_keys"]),
+        reason=str(data["reason"]),
+    )
+
+
 class CementWalCheckpointService:
     """Persists calibration rules, shard ledgers, and thermal model checkpoints in SQLite WAL."""
 
@@ -149,6 +191,7 @@ class CementWalCheckpointService:
         self._conn.row_factory = sqlite3.Row
         self._reducer = CoalHeatReducerService()
         self._stepper = CalcinerStepUpdateService(step_config)
+        self._handover = ShiftHandoverService()
         self._journal_mode = self._init_schema(initial_rule or CoalScaleSpec(rule_version="cal-2026.01"))
 
     def close(self) -> None:
@@ -217,6 +260,36 @@ class CementWalCheckpointService:
                 reason TEXT NOT NULL,
                 prev_lock_rev INTEGER NOT NULL,
                 new_lock_rev INTEGER NOT NULL,
+                created_ts INTEGER NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS sample_dedup_ledger (
+                rule_version TEXT NOT NULL,
+                kiln_line_id TEXT NOT NULL,
+                batch_seq INTEGER NOT NULL,
+                sample_ts INTEGER NOT NULL,
+                sample_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                shard_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_ts INTEGER NOT NULL,
+                PRIMARY KEY (rule_version, kiln_line_id, batch_seq, sample_ts, sample_id)
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_sample_dedup_key
+            ON sample_dedup_ledger (idempotency_key, status)
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS shift_handover_ledger (
+                shift_id TEXT PRIMARY KEY,
+                rule_version TEXT NOT NULL,
+                lock_rev INTEGER NOT NULL,
+                state_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                expected_kiln_lines TEXT NOT NULL,
+                decision_json TEXT NOT NULL,
                 created_ts INTEGER NOT NULL
             )
             """,
@@ -450,6 +523,35 @@ class CementWalCheckpointService:
             model_state = self._stepper.apply_step(model_state, grad_acc).model_state
         return model_state, heat_state, len(rows)
 
+    @staticmethod
+    def _sample_dedup_key(rec: ScaledClinkerRecord) -> tuple[str, str, int, int, str]:
+        return (
+            rec.rule_version,
+            rec.kiln_line_id,
+            rec.batch_seq,
+            rec.sample_ts,
+            rec.sample_id,
+        )
+
+    def _load_committed_dedup_keys(
+        self,
+        cur: sqlite3.Cursor,
+        rule_version: str,
+    ) -> set[tuple[str, str, int, int, str]]:
+        rows = cur.execute(
+            """
+            SELECT rule_version, kiln_line_id, batch_seq, sample_ts, sample_id
+            FROM sample_dedup_ledger
+            WHERE rule_version=? AND status='COMMITTED'
+            """,
+            (rule_version,),
+        ).fetchall()
+        return {
+            (str(r["rule_version"]), str(r["kiln_line_id"]), int(r["batch_seq"]),
+             int(r["sample_ts"]), str(r["sample_id"]))
+            for r in rows
+        }
+
     def commit_shard_batch(
         self,
         idempotency_key: str,
@@ -457,7 +559,16 @@ class CementWalCheckpointService:
         records: Sequence[ScaledClinkerRecord],
         expected_lock_rev: int,
     ) -> CommitReceipt:
-        """Commit a masked shard batch atomically under BEGIN IMMEDIATE optimistic lock."""
+        """Commit a masked shard atomically with shard-level and sample-level idempotency.
+
+        Retransmission after a broken feed line and re-packaged retries are safe:
+        every coal sample is keyed by its canonical identity
+        ``(rule_version, kiln_line_id, batch_seq, sample_ts, sample_id)`` in
+        ``sample_dedup_ledger``. Samples already accounted for by another committed
+        shard are filtered out before recomputation, so a retry can never count the
+        same coal sample twice even when it arrives under a new idempotency key or
+        inside a different shard split.
+        """
         if not idempotency_key.strip():
             raise ValueError("idempotency_key must be non-empty")
 
@@ -469,16 +580,43 @@ class CementWalCheckpointService:
                 (idempotency_key,),
             ).fetchone()
             if existing is not None and str(existing["status"]) == "COMMITTED":
-                lock_rev, active_rule = self._read_meta(cur)
-                ckpt = self._read_active_checkpoint(cur, active_rule)
+                # Replay returns the checkpoint bound to the original commit lock_rev,
+                # keeping the receipt consistent with the official heat consumption
+                # even when later shards have advanced the ledger.
+                replay_ckpt = self._read_active_checkpoint(
+                    cur, str(existing["rule_version"])
+                )
+                committed_at = cur.execute(
+                    """
+                    SELECT * FROM kiln_checkpoints
+                    WHERE rule_version=? AND lock_rev=? AND status!='ROLLED_BACK'
+                    ORDER BY ckpt_id DESC LIMIT 1
+                    """,
+                    (str(existing["rule_version"]), int(existing["lock_rev"])),
+                ).fetchone()
+                if committed_at is not None:
+                    replay_ckpt = CheckpointSnapshot(
+                        ckpt_id=int(committed_at["ckpt_id"]),
+                        rule_version=str(committed_at["rule_version"]),
+                        lock_rev=int(committed_at["lock_rev"]),
+                        step_index=int(committed_at["step_index"]),
+                        model_state=_decode_model_state(str(committed_at["model_state_json"])),
+                        heat_state=_decode_heat_state(str(committed_at["heat_state_json"])),
+                        state_hash=str(committed_at["state_hash"]),
+                        status=str(committed_at["status"]),
+                        journal_mode=self._journal_mode,
+                    )
                 cur.execute("COMMIT;")
                 return CommitReceipt(
                     idempotency_key=idempotency_key,
                     shard_id=str(existing["shard_id"]),
                     rule_version=str(existing["rule_version"]),
-                    lock_rev=lock_rev,
+                    lock_rev=int(existing["lock_rev"]),
                     idempotent_replay=True,
-                    checkpoint=ckpt,
+                    checkpoint=replay_ckpt,
+                    accepted_sample_count=int(existing["record_count"]),
+                    deduped_sample_count=0,
+                    duplicate_within_shard_count=0,
                 )
 
             lock_rev, active_rule = self._read_meta(cur)
@@ -493,9 +631,52 @@ class CementWalCheckpointService:
                         f"Shard {shard_id} sample {rec.sample_id} rule {rec.rule_version} != active {active_rule}"
                     )
 
-            shard_heat = self._reducer.reduce_records(records, rule_version=active_rule)
-            new_rev = lock_rev + 1
+            committed_keys = self._load_committed_dedup_keys(cur, active_rule)
+            accepted: list[ScaledClinkerRecord] = []
+            seen_in_shard: set[tuple[str, str, int, int, str]] = set()
+            deduped = 0
+            duplicate_within = 0
+            for rec in records:
+                key = self._sample_dedup_key(rec)
+                if key in committed_keys or key in seen_in_shard:
+                    if key in seen_in_shard and key not in committed_keys:
+                        duplicate_within += 1
+                    else:
+                        deduped += 1
+                    continue
+                seen_in_shard.add(key)
+                accepted.append(rec)
+
             now_ts = int(time.time())
+            for rec in accepted:
+                # UPSERT: a slot released by an earlier retraction is reclaimed rather
+                # than colliding with the retained RETRACTED audit row.
+                cur.execute(
+                    """
+                    INSERT INTO sample_dedup_ledger (
+                        rule_version, kiln_line_id, batch_seq, sample_ts, sample_id,
+                        idempotency_key, shard_id, status, created_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'COMMITTED', ?)
+                    ON CONFLICT(rule_version, kiln_line_id, batch_seq, sample_ts, sample_id) DO UPDATE SET
+                        idempotency_key=excluded.idempotency_key,
+                        shard_id=excluded.shard_id,
+                        status='COMMITTED',
+                        created_ts=excluded.created_ts
+                    """,
+                    (
+                        rec.rule_version,
+                        rec.kiln_line_id,
+                        rec.batch_seq,
+                        rec.sample_ts,
+                        rec.sample_id,
+                        idempotency_key,
+                        shard_id,
+                        now_ts,
+                    ),
+                )
+
+            shard_heat = self._reducer.reduce_records(accepted, rule_version=active_rule)
+            new_rev = lock_rev + 1
             cur.execute(
                 """
                 INSERT INTO batch_ingest_ledger (
@@ -517,9 +698,9 @@ class CementWalCheckpointService:
                     shard_id,
                     active_rule,
                     new_rev,
-                    len(records),
+                    len(accepted),
                     _encode_heat_state(shard_heat),
-                    _encode_records(records),
+                    _encode_records(accepted),
                     now_ts,
                 ),
             )
@@ -538,6 +719,9 @@ class CementWalCheckpointService:
                 lock_rev=new_rev,
                 idempotent_replay=False,
                 checkpoint=ckpt,
+                accepted_sample_count=len(accepted),
+                deduped_sample_count=deduped,
+                duplicate_within_shard_count=duplicate_within,
             )
         except Exception:
             cur.execute("ROLLBACK;")
@@ -571,6 +755,12 @@ class CementWalCheckpointService:
             cur.execute(
                 "UPDATE batch_ingest_ledger SET status='RETRACTED', lock_rev=? WHERE idempotency_key=?",
                 (new_rev, idempotency_key),
+            )
+            # Release the canonical sample slots so a corrected retransmission of the
+            # same coal samples can be accepted again instead of being deduped away.
+            cur.execute(
+                "UPDATE sample_dedup_ledger SET status='RETRACTED' WHERE idempotency_key=? AND status='COMMITTED'",
+                (idempotency_key,),
             )
             cur.execute(
                 """
@@ -639,6 +829,10 @@ class CementWalCheckpointService:
                     stale_rules,
                 )
                 isolated_shards = shard_res.rowcount
+                cur.execute(
+                    f"UPDATE sample_dedup_ledger SET status='ROLLED_BACK' WHERE rule_version IN ({placeholders}) AND status='COMMITTED'",
+                    stale_rules,
+                )
                 ckpt_res = cur.execute(
                     f"UPDATE kiln_checkpoints SET status='ROLLED_BACK' WHERE rule_version IN ({placeholders}) AND status!='ROLLED_BACK'",
                     stale_rules,
@@ -674,6 +868,143 @@ class CementWalCheckpointService:
                 isolated_shard_count=isolated_shards,
                 isolated_ckpt_count=isolated_ckpts,
                 checkpoint=ckpt,
+            )
+        except Exception:
+            cur.execute("ROLLBACK;")
+            raise
+
+    def _active_shard_records(
+        self,
+        cur: sqlite3.Cursor,
+        rule_version: str,
+    ) -> tuple[list[ScaledClinkerRecord], list[str]]:
+        rows = cur.execute(
+            """
+            SELECT idempotency_key, records_json FROM batch_ingest_ledger
+            WHERE rule_version=? AND status='COMMITTED'
+            ORDER BY rowid ASC
+            """,
+            (rule_version,),
+        ).fetchall()
+        all_records: list[ScaledClinkerRecord] = []
+        keys: list[str] = []
+        for row in rows:
+            all_records.extend(_decode_records(str(row["records_json"])))
+            keys.append(str(row["idempotency_key"]))
+        return all_records, keys
+
+    def adjudicate_shift_handover(
+        self,
+        shift_id: str,
+        expected_kiln_lines: Sequence[str],
+        expected_lock_rev: int,
+        require_certification: bool = False,
+    ) -> ShiftHandoverReceipt:
+        """Adjudicate a shift handover against the committed whole-shift sample set.
+
+        Official heat consumption is bound to the exact state hash recomputed from
+        every committed coal sample of the active rule version.  The decision is
+        persisted under ``shift_id``: replaying the same shift returns the original
+        adjudication instead of silently adopting a newer checkpoint, so concurrent
+        handover callers always observe receipt/official-result correspondence.
+        """
+        if not shift_id.strip():
+            raise ValueError("shift_id must be non-empty")
+
+        cur = self._conn.cursor()
+        cur.execute("BEGIN IMMEDIATE;")
+        try:
+            lock_rev, active_rule = self._read_meta(cur)
+            if expected_lock_rev != lock_rev:
+                raise OptimisticLockError(
+                    f"Optimistic lock conflict on handover: expected {expected_lock_rev}, actual {lock_rev}"
+                )
+
+            previous = cur.execute(
+                "SELECT * FROM shift_handover_ledger WHERE shift_id=?",
+                (shift_id,),
+            ).fetchone()
+            if previous is not None:
+                decision = _decode_handover_decision(str(previous["decision_json"]))
+                cur.execute("COMMIT;")
+                return ShiftHandoverReceipt(
+                    shift_id=shift_id,
+                    lock_rev=int(previous["lock_rev"]),
+                    decision=decision,
+                    idempotent_replay=True,
+                )
+
+            all_records, receipt_keys = self._active_shard_records(cur, active_rule)
+
+            coverage_map: dict[str, dict[str, int]] = {}
+            for line_id in expected_kiln_lines:
+                coverage_map[str(line_id)] = {"active": 0, "masked": 0, "reported": 0}
+            for rec in all_records:
+                bucket = coverage_map.get(rec.kiln_line_id)
+                if bucket is None:
+                    # Samples from lines not on this shift's duty roster are ignored
+                    # rather than allowed to inflate the official heat consumption.
+                    continue
+                bucket["reported"] = 1
+                if rec.masked or rec.effective_weight <= 0.0:
+                    bucket["masked"] += 1
+                else:
+                    bucket["active"] += 1
+
+            coverage = tuple(
+                KilnLineCoverage(
+                    kiln_line_id=line_id,
+                    reported=bool(bucket["reported"]),
+                    active_sample_count=bucket["active"],
+                    masked_sample_count=bucket["masked"],
+                )
+                for line_id, bucket in sorted(coverage_map.items())
+            )
+
+            heat_state = self._reducer.reduce_records(all_records, rule_version=active_rule)
+            model_state = self._stepper.initial_model(active_rule)
+            if all_records:
+                grad_acc = self._stepper.accumulate_gradients(all_records, model_state)
+                model_state = self._stepper.apply_step(model_state, grad_acc).model_state
+            ckpt = self._read_active_checkpoint(cur, active_rule)
+
+            decision = self._handover.adjudicate(
+                shift_id=shift_id,
+                expected_kiln_lines=expected_kiln_lines,
+                coverage=coverage,
+                heat_state=heat_state,
+                model_state=model_state,
+                state_hash=ckpt.state_hash,
+                lock_rev=lock_rev,
+                receipt_idempotency_keys=receipt_keys,
+                require_certification=require_certification,
+            )
+
+            now_ts = int(time.time())
+            cur.execute(
+                """
+                INSERT INTO shift_handover_ledger (
+                    shift_id, rule_version, lock_rev, state_hash, status,
+                    expected_kiln_lines, decision_json, created_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    shift_id,
+                    active_rule,
+                    lock_rev,
+                    ckpt.state_hash,
+                    decision.status,
+                    json.dumps(sorted(str(x) for x in expected_kiln_lines), separators=(",", ":")),
+                    _encode_handover_decision(decision),
+                    now_ts,
+                ),
+            )
+            cur.execute("COMMIT;")
+            return ShiftHandoverReceipt(
+                shift_id=shift_id,
+                lock_rev=lock_rev,
+                decision=decision,
+                idempotent_replay=False,
             )
         except Exception:
             cur.execute("ROLLBACK;")
